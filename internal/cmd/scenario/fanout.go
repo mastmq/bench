@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/mastmq/bench/internal/domain/report"
-	"github.com/mastmq/bench/internal/infra/load"
 	"github.com/urfave/cli/v3"
 )
 
@@ -43,45 +42,23 @@ func fanoutCommand() *cli.Command {
 }
 
 func runFanout(ctx context.Context, cmd *cli.Command) error {
-	cfg := configFrom(cmd)
-	subs := cmd.Int("subscribers")
-	rate := cmd.Int("rate")
-	duration := cmd.Duration("duration")
-	topic := cmd.String("topic")
+	subs, rate := cmd.Int("subscribers"), cmd.Int("rate")
 
-	collector := load.NewCollector(subs * rate * int(duration.Seconds()))
-
-	subClients, err := startSubscribers(cfg.Subscribers(), subs, topic, collector)
-	if err != nil {
-		return err
-	}
-
-	defer disconnectAll(subClients)
-
-	time.Sleep(time.Second)
-
-	sent, elapsed, errs := publish(ctx, cfg, 1, rate, cmd.Int("size"), duration, topic)
-
-	time.Sleep(settleDelay)
-
-	delivered := collector.Received()
-
-	res := report.Result{
-		Scenario: fmt.Sprintf("fanout 1pub x%d/s -> %dsub qos%d", rate, subs, cfg.QoS),
-		Broker:   cfg.Target(),
-		Started:  time.Now().Add(-elapsed),
-		Duration: elapsed,
-		Clients:  subs + 1,
-		Sent:     sent,
-		Received: delivered,
-		Expected: sent * int64(subs),
-		Errors:   errs,
-		Latency:  report.Summarise(collector.Samples()),
-		Notes: []string{
-			fmt.Sprintf("expected %d deliveries (%d sent x %d subscribers), saw %d",
-				sent*int64(subs), sent, subs, delivered),
+	return runTraffic(ctx, cmd, traffic{
+		label: func(qos byte) string {
+			return fmt.Sprintf("fanout 1pub x%d/s -> %dsub qos%d", rate, subs, qos)
 		},
-	}
-
-	return emit(cmd, res)
+		// One publisher is the scenario, however many workers share the
+		// subscribers: it lands on worker 0.
+		publishers:  1,
+		subscribers: subs,
+		rate:        rate,
+		size:        cmd.Int("size"),
+		duration:    cmd.Duration("duration"),
+		topic:       cmd.String("topic"),
+		note: func(m report.Merged) string {
+			return fmt.Sprintf("expected %d deliveries (%d sent x %d subscribers), saw %d",
+				m.Expected, m.Sent, m.Subscribers, m.Received)
+		},
+	})
 }

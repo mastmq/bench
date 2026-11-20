@@ -10,8 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
-	"slices"
 	"time"
 )
 
@@ -21,6 +19,10 @@ type Result struct {
 	Broker   string        `json:"broker"`
 	Started  time.Time     `json:"started"`
 	Duration time.Duration `json:"duration_ns"`
+
+	// Workers is how many generator processes produced the result. One
+	// process is omitted, so a single-process result reads as it always did.
+	Workers int `json:"workers,omitempty"`
 
 	// Clients is how many connections the scenario held open.
 	Clients int `json:"clients"`
@@ -90,39 +92,6 @@ func (r Result) Loss() float64 {
 	return float64(expected-r.Received) / float64(expected)
 }
 
-// Summarise computes percentiles from raw samples.
-//
-// It sorts a copy: a caller that collected samples concurrently should not
-// have its slice reordered underneath it.
-func Summarise(samples []time.Duration) *Latency {
-	if len(samples) == 0 {
-		return nil
-	}
-
-	sorted := slices.Clone(samples)
-	slices.Sort(sorted)
-
-	return &Latency{
-		Min: sorted[0],
-		P50: percentile(sorted, p50),
-		P95: percentile(sorted, p95),
-		P99: percentile(sorted, p99),
-		Max: sorted[len(sorted)-1],
-	}
-}
-
-// percentile picks the nearest-rank value from an already sorted slice.
-func percentile(sorted []time.Duration, p float64) time.Duration {
-	if len(sorted) == 0 {
-		return 0
-	}
-
-	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
-	idx = max(0, min(idx, len(sorted)-1))
-
-	return sorted[idx]
-}
-
 // WriteText prints a result for a human reading a terminal.
 func (r Result) WriteText(w io.Writer) error {
 	out := func(format string, args ...any) error {
@@ -137,6 +106,12 @@ func (r Result) WriteText(w io.Writer) error {
 
 	if err := out("  duration   %s\n  clients    %d\n", r.Duration.Round(time.Millisecond), r.Clients); err != nil {
 		return err
+	}
+
+	if r.Workers > 1 {
+		if err := out("  workers    %d\n", r.Workers); err != nil {
+			return err
+		}
 	}
 
 	return r.writeBody(out)

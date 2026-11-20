@@ -10,6 +10,7 @@ import (
 
 	paho "github.com/eclipse/paho.mqtt.golang"
 	"github.com/mastmq/bench/internal/domain/report"
+	"github.com/mastmq/bench/internal/domain/shard"
 	"github.com/mastmq/bench/internal/infra/load"
 	"github.com/urfave/cli/v3"
 )
@@ -29,7 +30,7 @@ func Commands() []*cli.Command {
 
 // commonFlags are shared by every scenario.
 func commonFlags() []cli.Flag {
-	return []cli.Flag{
+	return append([]cli.Flag{
 		&cli.StringFlag{
 			Name:    "broker",
 			Usage:   "broker address, for example tcp://emq-emqx:1883",
@@ -70,7 +71,7 @@ func commonFlags() []cli.Flag {
 			Name:  "json",
 			Usage: "emit the result as JSON instead of text",
 		},
-	}
+	}, workerFlags()...)
 }
 
 func configFrom(cmd *cli.Command) load.Config {
@@ -106,15 +107,16 @@ func connectCommand() *cli.Command {
 		Flags: append(commonFlags(),
 			&cli.IntFlag{Name: "clients", Value: defaultClients},
 			&cli.DurationFlag{Name: "hold", Value: defaultHold},
-			&cli.IntFlag{Name: "concurrency", Usage: "parallel dials", Value: defaultConcurrency},
+			&cli.IntFlag{Name: "concurrency", Usage: "parallel dials, in each worker", Value: defaultConcurrency},
 		),
 		Action: runConnect,
 	}
 }
 
-// dialAll opens n connections with bounded parallelism and reports how long
-// it took, which is the number that matters during a reconnect storm.
-func dialAll(cfg load.Config, n, concurrency int) ([]paho.Client, int64, time.Duration) {
+// dialAll opens connections first .. first+n-1 with bounded parallelism and
+// reports how long it took, which is the number that matters during a
+// reconnect storm.
+func dialAll(cfg load.Config, first, n, concurrency int) ([]paho.Client, int64, time.Duration) {
 	var (
 		mu      sync.Mutex
 		clients []paho.Client
@@ -125,7 +127,7 @@ func dialAll(cfg load.Config, n, concurrency int) ([]paho.Client, int64, time.Du
 
 	start := time.Now()
 
-	for i := range n {
+	for i := first; i < first+n; i++ {
 		wg.Add(1)
 
 		go func(i int) {
@@ -158,36 +160,60 @@ func runConnect(ctx context.Context, cmd *cli.Command) error {
 	cfg := configFrom(cmd)
 	want := cmd.Int("clients")
 
-	clients, errs, elapsed := dialAll(cfg, want, cmd.Int("concurrency"))
-
-	res := report.Result{
-		Scenario: fmt.Sprintf("connect x%d", want),
-		Broker:   cfg.Broker,
-		Started:  time.Now().Add(-elapsed),
-		Duration: elapsed,
-		Clients:  0,
-		Sent:     0,
-		Received: 0,
-		Errors:   0,
-		Expected: 0,
-		Latency:  nil,
-		Notes:    nil,
-	}
-	res.Clients = len(clients)
-	res.Errors = errs
-	res.Notes = append(res.Notes,
-		fmt.Sprintf("established %d/%d in %s (%.0f conn/s)",
-			len(clients), want, res.Duration.Round(time.Millisecond),
-			float64(len(clients))/res.Duration.Seconds()))
-
-	if err := emit(cmd, res); err != nil {
+	w, err := workersFrom(cmd)
+	if err != nil {
 		return err
 	}
 
-	// Hold them, so whoever is watching the broker sees steady-state memory
-	// rather than the peak during a dial storm.
+	first, n := shard.Range(want, w.count, w.index)
+
+	session, err := w.join(cfg)
+	if err != nil {
+		return err
+	}
+
+	if session != nil {
+		defer session.Close()
+	}
+
+	// A storm is only a storm if the workers dial at once.
+	if err := w.rendezvous(ctx, session); err != nil {
+		return err
+	}
+
+	clients, errs, elapsed := dialAll(cfg, first, n, cmd.Int("concurrency"))
+	defer disconnectAll(clients)
+
+	merged, ok, err := w.gather(ctx, session, report.Partial{
+		Worker:      w.index,
+		Workers:     w.count,
+		Clients:     len(clients),
+		Subscribers: 0,
+		Sent:        0,
+		Received:    0,
+		Errors:      errs,
+		Duration:    elapsed,
+		Latency:     nil,
+	})
+	if err != nil {
+		return err
+	}
+
+	if ok {
+		if err := emitConnect(cmd, cfg, want, merged); err != nil {
+			return err
+		}
+	}
+
+	return hold(ctx, cmd, len(clients))
+}
+
+// hold keeps the connections open, so whoever is watching the broker sees
+// steady-state memory rather than the peak during a dial storm. Every worker
+// holds, not only the one that reported.
+func hold(ctx context.Context, cmd *cli.Command, n int) error {
 	if _, err := fmt.Fprintf(cmd.Root().Writer, "\nholding %d connections for %s\n",
-		len(clients), cmd.Duration("hold")); err != nil {
+		n, cmd.Duration("hold")); err != nil {
 		return fmt.Errorf("scenario: writing progress: %w", err)
 	}
 
@@ -196,9 +222,29 @@ func runConnect(ctx context.Context, cmd *cli.Command) error {
 	case <-ctx.Done():
 	}
 
-	for _, c := range clients {
-		c.Disconnect(load.DisconnectQuiesce)
+	return nil
+}
+
+// emitConnect reports a connect run. The rate is the whole run's
+// connections over the slowest worker's time, which is how long the storm
+// lasted.
+func emitConnect(cmd *cli.Command, cfg load.Config, want int, m report.Merged) error {
+	res := report.Result{
+		Scenario: fmt.Sprintf("connect x%d", want),
+		Broker:   cfg.Broker,
+		Started:  time.Now().Add(-m.Duration),
+		Duration: m.Duration,
+		Workers:  m.Workers,
+		Clients:  m.Clients,
+		Sent:     0,
+		Received: 0,
+		Errors:   m.Errors,
+		Expected: 0,
+		Latency:  nil,
+		Notes: []string{fmt.Sprintf("established %d/%d in %s (%.0f conn/s)",
+			m.Clients, want, m.Duration.Round(time.Millisecond),
+			float64(m.Clients)/m.Duration.Seconds())},
 	}
 
-	return nil
+	return emit(cmd, res)
 }

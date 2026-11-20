@@ -19,11 +19,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	paho "github.com/eclipse/paho.mqtt.golang"
+	"github.com/mastmq/bench/internal/domain/report"
 )
 
 // Config is what every scenario needs to reach the broker.
@@ -63,9 +65,16 @@ func (c Config) Target() string {
 // closing. Short: a benchmark's clients have nothing worth draining.
 const DisconnectQuiesce = 100
 
-// timestampBytes is the width of the nanosecond timestamp each payload
-// carries in front of its filler.
-const timestampBytes = 8
+// The payload starts with the nanosecond send time and then the index of
+// the worker that sent it, followed by filler.
+const (
+	timestampBytes = 8
+	originBytes    = 2
+	headerBytes    = timestampBytes + originBytes
+)
+
+// MaxWorkers is how many workers the payload's origin field can tell apart.
+const MaxWorkers = math.MaxUint16 + 1
 
 // Errors reported by this package.
 var (
@@ -98,72 +107,89 @@ func Connect(cfg Config, id string) (paho.Client, error) {
 	return client, nil
 }
 
-// Payload builds a message of the requested size carrying the send time.
+// Payload builds a message of the requested size carrying the send time and
+// the worker that sent it.
 //
 // The timestamp is in the payload rather than an MQTT 5 property so the same
-// harness works against a v3.1.1 broker.
-func Payload(size int, sent time.Time) []byte {
-	if size < timestampBytes {
-		size = timestampBytes
+// harness works against a v3.1.1 broker. The worker index is there because a
+// latency is only as good as the agreement between the clock that stamped it
+// and the clock that reads it, and with several generator processes on
+// several hosts those are often not the same clock.
+func Payload(size int, sent time.Time, worker int) []byte {
+	if size < headerBytes {
+		size = headerBytes
 	}
 
 	buf := make([]byte, size)
 	binary.BigEndian.PutUint64(buf, uint64(sent.UnixNano()))
+	binary.BigEndian.PutUint16(buf[timestampBytes:], uint16(worker)) //nolint:gosec // bounded by --workers
 
 	return buf
 }
 
-// LatencyOf recovers how long a payload took to arrive. It returns false for
-// anything too short to carry a timestamp, which is how traffic that is not
-// ours is ignored.
-func LatencyOf(payload []byte, now time.Time) (time.Duration, bool) {
-	if len(payload) < timestampBytes {
-		return 0, false
+// Delivery is what a subscriber can recover from one of our payloads.
+type Delivery struct {
+	Latency time.Duration
+	// Origin is the index of the worker that published it.
+	Origin int
+}
+
+// Decode recovers how long a payload took to arrive and who sent it. It
+// returns false for anything too short to carry both, which is how traffic
+// that is not ours is ignored.
+func Decode(payload []byte, now time.Time) (Delivery, bool) {
+	if len(payload) < headerBytes {
+		return Delivery{Latency: 0, Origin: 0}, false
 	}
 
 	sent := int64(binary.BigEndian.Uint64(payload)) //nolint:gosec // round-trips our own value
 
-	return now.Sub(time.Unix(0, sent)), true
+	return Delivery{
+		Latency: now.Sub(time.Unix(0, sent)),
+		Origin:  int(binary.BigEndian.Uint16(payload[timestampBytes:])),
+	}, true
 }
 
-// Collector gathers latency samples from concurrent subscribers.
+// Collector counts deliveries from concurrent subscribers and keeps the
+// latency of those it can trust.
 type Collector struct {
 	mu       sync.Mutex
-	samples  []time.Duration
+	latency  *report.Histogram
 	received atomic.Int64
 }
 
-// NewCollector preallocates room for the expected number of samples.
-func NewCollector(expected int) *Collector {
+// NewCollector returns an empty collector.
+func NewCollector() *Collector {
 	return &Collector{
 		mu:       sync.Mutex{},
-		samples:  make([]time.Duration, 0, expected),
+		latency:  report.NewHistogram(),
 		received: atomic.Int64{},
 	}
 }
 
-// Observe records one delivery.
+// Count records a delivery whose latency is not to be trusted: it counts
+// towards what arrived but not towards how late.
+func (c *Collector) Count() { c.received.Add(1) }
+
+// Observe records a delivery and its latency.
 func (c *Collector) Observe(latency time.Duration) {
 	c.received.Add(1)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.samples = append(c.samples, latency)
+	c.latency.Record(latency)
 }
 
 // Received returns how many deliveries were seen.
 func (c *Collector) Received() int64 { return c.received.Load() }
 
-// Samples returns a copy of the observations.
-func (c *Collector) Samples() []time.Duration {
+// Latency returns a copy of the latency histogram.
+func (c *Collector) Latency() *report.Histogram {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	out := make([]time.Duration, len(c.samples))
-	copy(out, c.samples)
-
-	return out
+	return c.latency.Clone()
 }
 
 // Pace calls send on a fixed schedule for the given duration and reports how

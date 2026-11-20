@@ -30,6 +30,27 @@ $ mastbench fanout     --broker tcp://broker:1883 --subscribers 2000 --rate 20
 
 Every scenario takes `--qos 0|1|2` and `--json`.
 
+## More than one generator
+
+One process runs out of CPU, sockets or memory well before a broker does, so a result from one process is the generator's ceiling rather than the broker's. Every scenario can be split over several processes or pods with `--workers`:
+
+```console
+$ mastbench throughput --broker tcp://broker:1883 --publishers 40 --subscribers 40 --rate 100 --workers 4 --worker-index 1 &
+$ mastbench throughput --broker tcp://broker:1883 --publishers 40 --subscribers 40 --rate 100 --workers 4 --worker-index 2 &
+$ mastbench throughput --broker tcp://broker:1883 --publishers 40 --subscribers 40 --rate 100 --workers 4 --worker-index 3 &
+$ mastbench throughput --broker tcp://broker:1883 --publishers 40 --subscribers 40 --rate 100 --workers 4 --worker-index 0
+```
+
+Counts are totals for the whole run: each worker takes an even share of the publishers, subscribers or connections, and client ids stay the same as in a single-process run, so two workers never collide. Every worker gets the same flags; only `--worker-index` differs. In `fanout` the one publisher is on worker 0 and the subscribers are shared.
+
+The workers coordinate through the broker being measured, on control topics under `bench/control/<run-id>` (`--run-id`, defaulting to `--prefix`). Each one connects its subscribers and announces it is ready; worker 0 waits for all of them and then says go, so every subscriber in the run is listening before the first publish anywhere. At the end each worker sends its counts and its latency histogram to worker 0, which merges them and prints the one result; the others print a line to stderr saying they handed over. A worker that never shows up fails the run after `--rendezvous-timeout` instead of producing a smaller result.
+
+Latency is merged from histograms, not from each worker's percentiles. A p99 of p99s is not a p99 of anything. The histogram reports each percentile at most 0.8% above the true value.
+
+A latency is only as good as the agreement between the clock that stamped the message and the clock that reads it. By default a worker therefore measures latency only on messages it published itself and still counts every delivery for loss; the result says how many deliveries the latency figures cover. When every worker reads the same clock, as processes on one host do, `--trust-clocks` measures all of them. Pods on different nodes are only as close as their NTP sync, so leave it off there.
+
+`deployments/job-workers.yaml` runs this as an Indexed Job: Kubernetes gives each pod its index in `JOB_COMPLETION_INDEX`, which `mastbench` reads as `--worker-index`. `just smoke-workers` runs a short split run against a local broker.
+
 ## Reading the output
 
 ```
@@ -53,6 +74,13 @@ Run it inside the cluster. A `kubectl port-forward` funnels every client through
 ```console
 $ kubectl -n <namespace> apply -f deployments/job.yaml
 $ kubectl -n <namespace> logs -f job/mastbench
+```
+
+When one pod is not enough, `deployments/job-workers.yaml` spreads the same run over several, and pod 0 prints the merged result:
+
+```console
+$ kubectl -n <namespace> apply -f deployments/job-workers.yaml
+$ kubectl -n <namespace> logs -f -l job-name=mastbench-workers,batch.kubernetes.io/job-completion-index=0
 ```
 
 Two cautions worth reading before pointing this at a shared environment.
