@@ -6,7 +6,7 @@ require (
 	github.com/carlmjohnson/versioninfo v0.22.5
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/mastmq/mochi/v2 v2.7.16
-	github.com/urfave/cli/v3 v3.14.0
+	github.com/urfave/cli/v3 v3.16.0
 )
 
 require (
